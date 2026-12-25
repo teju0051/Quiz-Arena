@@ -83,7 +83,7 @@ export async function POST(req: Request) {
       );
     }
 
-    // 4. Fetch current question with strict null check
+    // 4. Fetch current question
     const questionNumber = session.current_question_index + 1;
     const { data: question } = await admin
       .from("quiz_questions")
@@ -103,6 +103,7 @@ export async function POST(req: Request) {
     const { data: existingAnswer } = await admin
       .from("quiz_answers")
       .select("id")
+      .eq("quiz_session_id", session.id)
       .eq("question_id", question.id)
       .eq("team_id", team.id)
       .maybeSingle();
@@ -114,8 +115,9 @@ export async function POST(req: Request) {
       );
     }
 
-    // 6. Record answer (points are finalized in lock_and_reveal for First-Correct-Only)
+    // 6. Record answer with quiz_session_id included
     const { error: insertErr } = await admin.from("quiz_answers").insert({
+      quiz_session_id: session.id,
       question_id: question.id,
       team_id: team.id,
       selected_answer,
