@@ -1,104 +1,138 @@
 import { NextResponse } from "next/server";
-import { getSupabaseAdmin, broadcastQuizEvent } from "@/lib/supabase";
+import { getSupabaseAdmin } from "@/lib/supabase";
 import { getTeamToken, hashToken } from "@/lib/auth";
-import { submitAnswerSchema } from "@/lib/validators";
+import type { AnswerOptionKey } from "@/lib/types";
 
-export async function POST(request: Request) {
-  const teamToken = await getTeamToken();
-  if (!teamToken) {
-    return NextResponse.json(
-      { error: "Team session not found" },
-      { status: 401 },
-    );
-  }
+const VALID_OPTIONS: AnswerOptionKey[] = ["A", "B", "C", "D"];
 
+export async function POST(req: Request) {
   try {
-    const body = await request.json();
-    const parsed = submitAnswerSchema.safeParse(body);
-    if (!parsed.success) {
+    const body = await req.json();
+    const join_code = String(body.join_code ?? "")
+      .trim()
+      .toUpperCase();
+    const selected_answer = String(body.selected_answer ?? "")
+      .trim()
+      .toUpperCase() as AnswerOptionKey;
+
+    if (!join_code || !VALID_OPTIONS.includes(selected_answer)) {
       return NextResponse.json(
-        { error: "Invalid answer payload" },
+        {
+          error:
+            "Valid join_code and selected_answer (A, B, C, or D) are required",
+        },
         { status: 400 },
       );
     }
 
-    const joinCode = parsed.data.join_code.toUpperCase();
+    const teamToken = await getTeamToken();
+    if (!teamToken) {
+      return NextResponse.json(
+        { error: "Unauthorized team device" },
+        { status: 401 },
+      );
+    }
+
     const admin = getSupabaseAdmin();
 
-    const { data: session } = await admin
+    // 1. Fetch active session
+    const { data: session, error: sessionErr } = await admin
       .from("quiz_sessions")
       .select("*")
-      .eq("join_code", joinCode)
+      .eq("join_code", join_code)
       .maybeSingle();
 
-    if (!session || session.status !== "active") {
+    if (sessionErr || !session) {
       return NextResponse.json(
-        { error: "Question is not accepting answers" },
-        { status: 409 },
+        { error: "Quiz session not found" },
+        { status: 404 },
       );
     }
 
-    // Server-authoritative deadline enforcement (1s grace for network latency)
-    const now = Date.now();
-    const deadlineMs = session.current_question_deadline
-      ? new Date(session.current_question_deadline).getTime() + 1000
-      : 0;
-
-    if (now > deadlineMs) {
+    if (session.status !== "active") {
       return NextResponse.json(
-        { error: "Time has expired for this question" },
-        { status: 409 },
+        { error: "Question is not currently accepting answers" },
+        { status: 400 },
       );
     }
 
+    // 2. Enforce server-side deadline
+    if (
+      session.current_question_deadline &&
+      Date.now() > new Date(session.current_question_deadline).getTime()
+    ) {
+      return NextResponse.json(
+        { error: "Time expired for this question" },
+        { status: 400 },
+      );
+    }
+
+    // 3. Verify team belongs to this session
+    const teamHash = hashToken(teamToken);
     const { data: team } = await admin
       .from("quiz_teams")
       .select("id")
       .eq("quiz_session_id", session.id)
-      .eq("team_session_token_hash", hashToken(teamToken))
+      .eq("team_session_token_hash", teamHash)
       .maybeSingle();
 
     if (!team) {
-      return NextResponse.json({ error: "Unauthorized team" }, { status: 403 });
+      return NextResponse.json(
+        { error: "Team not registered in this quiz session" },
+        { status: 403 },
+      );
     }
 
+    // 4. Fetch current question with strict null check
+    const questionNumber = session.current_question_index + 1;
     const { data: question } = await admin
       .from("quiz_questions")
-      .select("id")
+      .select("id, correct_answer")
       .eq("quiz_session_id", session.id)
-      .eq("question_number", session.current_question_index + 1)
-      .single();
+      .eq("question_number", questionNumber)
+      .maybeSingle();
 
+    if (!question) {
+      return NextResponse.json(
+        { error: "Current question not found" },
+        { status: 404 },
+      );
+    }
+
+    // 5. Prevent duplicate submissions for the same question
+    const { data: existingAnswer } = await admin
+      .from("quiz_answers")
+      .select("id")
+      .eq("question_id", question.id)
+      .eq("team_id", team.id)
+      .maybeSingle();
+
+    if (existingAnswer) {
+      return NextResponse.json(
+        { error: "Your team has already locked in an answer" },
+        { status: 409 },
+      );
+    }
+
+    // 6. Record answer (points are finalized in lock_and_reveal for First-Correct-Only)
     const { error: insertErr } = await admin.from("quiz_answers").insert({
-      quiz_session_id: session.id,
       question_id: question.id,
       team_id: team.id,
-      selected_answer: parsed.data.selected_answer,
-      is_correct: false,
-      points_awarded: 0,
+      selected_answer,
     });
 
     if (insertErr) {
-      if (insertErr.code === "23505") {
-        return NextResponse.json(
-          { error: "Your team has already locked in an answer" },
-          { status: 409 },
-        );
-      }
       return NextResponse.json(
-        { error: "Could not record answer" },
+        { error: insertErr.message || "Could not save answer" },
         { status: 500 },
       );
     }
 
-    // Notify host that a team answered (never expose the selected option)
-    await broadcastQuizEvent(joinCode, "answer_submitted", { teamId: team.id });
-
-    return NextResponse.json({
-      locked: true,
-      selected_answer: parsed.data.selected_answer,
-    });
-  } catch {
-    return NextResponse.json({ error: "Submission failed" }, { status: 500 });
+    return NextResponse.json({ ok: true, selected_answer });
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Internal server error";
+    console.error("Answer route error:", err);
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
